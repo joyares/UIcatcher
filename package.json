@@ -1,0 +1,17 @@
+{
+  "name": "uicatcher",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node capture.js",
+    "help": "node capture.js --help"
+  },
+  "keywords": [],
+  "type": "module",
+  "dependencies": {
+    "inquirer": "^16.0.2",
+    "playwright": "^1.66.1",
+    "playwright-single-file": "^0.0.5"
+  }
+}
