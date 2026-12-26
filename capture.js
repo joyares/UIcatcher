@@ -164,7 +164,17 @@ function isSkippable(href) {
 // True if the path, query or hash contains a word from UNSAFE_WORDS.
 function looksUnsafe(href) {
   const u = new URL(href);
-  return `${u.pathname} ${u.search} ${u.hash}`
+  let text = `${u.pathname} ${u.search} ${u.hash}`;
+  // Servers decode %xx before routing, so decode (also double encoding) first.
+  // Anything that cannot be decoded counts as unsafe.
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(text); i++) {
+    try {
+      text = decodeURIComponent(text);
+    } catch {
+      return true;
+    }
+  }
+  return text
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2') // deleteUser -> delete User
     .split(/[^A-Za-z]+/)
     .some((word) => UNSAFE_WORDS.has(word.toLowerCase()));
@@ -451,16 +461,39 @@ async function findVisiblePassword(page) {
 
 // Refuse to send credentials anywhere but the configured site. An http -> https
 // upgrade of the same host counts as the same site.
-function assertLoginTarget(target, cfg) {
+function isLoginTarget(target, cfg) {
   const want = new URL(cfg.url);
   const got = new URL(target);
   const upgraded = want.protocol === 'http:' && got.protocol === 'https:' &&
     !want.port && !got.port && want.hostname === got.hostname;
-  if (got.origin === want.origin || upgraded || cfg.loginOrigins.includes(got.origin)) return;
+  return got.origin === want.origin || upgraded || cfg.loginOrigins.includes(got.origin);
+}
+
+function assertLoginTarget(target, cfg) {
+  if (isLoginTarget(target, cfg)) return;
+  const got = new URL(target);
   throw new Error(
     `Not sending credentials to ${got.origin}: it is not the origin of --url. ` +
     `If you trust it (single sign-on), add --login-origin ${got.origin} or use --manual-login.`,
   );
+}
+
+// The checks before filling cannot see what page scripts or an unusual submit
+// button do afterwards, so also stop form posts and navigations that leave the
+// allowed origins while the credentials are on the page.
+async function guardLoginRequests(context, cfg) {
+  const blocked = [];
+  const handler = (route) => {
+    const req = route.request();
+    const sends = req.method() !== 'GET' || req.isNavigationRequest();
+    if (sends && /^https?:/i.test(req.url()) && !isLoginTarget(req.url(), cfg)) {
+      blocked.push(req.url());
+      return route.abort();
+    }
+    return route.continue();
+  };
+  await context.route('**/*', handler);
+  return { blocked, release: () => context.unroute('**/*', handler) };
 }
 
 // Automatic login (spec section 5). Returns true when a login form was found
@@ -478,46 +511,58 @@ async function automaticLogin(page, cfg) {
   const form = pwd.locator('xpath=ancestor::form[1]');
   const hasForm = (await form.count().catch(() => 0)) > 0;
 
-  // Check both the page we are on and where the form would be sent.
-  assertLoginTarget(page.url(), cfg);
-  const actions = await pwd.evaluate((el) => {
+  // A handle stays tied to this document: if the page is replaced, fill() fails
+  // instead of typing into whatever loaded in its place.
+  const pwdEl = await pwd.elementHandle();
+  const targets = await pwdEl.evaluate((el) => {
+    const out = [el.ownerDocument.location.href];
     const owner = el.form;
-    if (!owner) return [];
-    const nodes = [owner, ...owner.querySelectorAll('[formaction]')];
-    return nodes
-      .map((n) => n.getAttribute(n === owner ? 'action' : 'formaction'))
-      .filter(Boolean)
-      .map((v) => new URL(v, document.baseURI).href);
+    if (!owner) return out;
+    // form.elements includes controls linked with form="id"; image buttons are
+    // not listed there.
+    const controls = [...owner.elements, ...owner.querySelectorAll('input[type="image"]')];
+    const attrs = [owner.getAttribute('action'), ...controls.map((c) => c.getAttribute('formaction'))];
+    for (const v of attrs) if (v) out.push(new URL(v, document.baseURI).href);
+    return out;
   });
-  for (const action of actions) {
-    if (/^https?:/i.test(action)) assertLoginTarget(action, cfg);
+  for (const target of targets) {
+    if (/^https?:/i.test(target)) assertLoginTarget(target, cfg);
   }
 
   let userField = null;
   if (hasForm) userField = await firstVisible(form, USERNAME_SELECTORS);
   if (!userField) userField = await firstVisible(page, USERNAME_SELECTORS);
 
-  if (userField) {
-    await userField.fill(cfg.username);
-  } else {
-    console.log('  ! No username field found; filling only the password.');
+  const guard = await guardLoginRequests(page.context(), cfg);
+  try {
+    if (userField) {
+      await userField.fill(cfg.username);
+    } else {
+      console.log('  ! No username field found; filling only the password.');
+    }
+    await pwdEl.fill(cfg.password);
+
+    // Submit: first visible submit-like control, scoped to the form first.
+    let submit = hasForm ? await firstVisible(form, SUBMIT_SELECTORS) : null;
+    if (!submit) submit = await firstVisible(page, SUBMIT_SELECTORS);
+
+    if (submit) {
+      await submit.click().catch((e) => console.log(`  ! Click on submit failed: ${e.message}`));
+    } else {
+      // No visible button: pressing Enter in the password field submits most forms.
+      await pwdEl.press('Enter').catch(() => {});
+    }
+
+    // Give the post-login navigation time to start and finish.
+    await page.waitForLoadState('domcontentloaded', { timeout: 60000 }).catch(() => {});
+    await sleep(2500);
+  } finally {
+    await guard.release();
   }
-  await pwd.fill(cfg.password);
-
-  // Submit: first visible submit-like control, scoped to the form first.
-  let submit = hasForm ? await firstVisible(form, SUBMIT_SELECTORS) : null;
-  if (!submit) submit = await firstVisible(page, SUBMIT_SELECTORS);
-
-  if (submit) {
-    await submit.click().catch((e) => console.log(`  ! Click on submit failed: ${e.message}`));
-  } else {
-    // No visible button: pressing Enter in the password field submits most forms.
-    await pwd.press('Enter').catch(() => {});
+  if (guard.blocked.length) {
+    console.log(`  ! Blocked while logging in: ${guard.blocked.join(', ')}`);
+    assertLoginTarget(guard.blocked[0], cfg);
   }
-
-  // Give the post-login navigation time to start and finish.
-  await page.waitForLoadState('domcontentloaded', { timeout: 60000 }).catch(() => {});
-  await sleep(2500);
 
   // Still on a login screen? Then login did not work (or 2FA is required).
   if (await findVisiblePassword(page)) {
