@@ -4,6 +4,7 @@
 // Plain ESM, no build step. All logic lives in this one file on purpose.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { chromium } from 'playwright';
@@ -24,10 +25,10 @@ const DEFAULTS = {
 // Flags that take a value. Booleans are listed separately.
 const VALUE_FLAGS = new Set([
   'name', 'url', 'username', 'password', 'base-dir', 'out',
-  'max-pages', 'max-depth', 'delay',
+  'max-pages', 'max-depth', 'delay', 'login-origin',
 ]);
 const BOOL_FLAGS = new Set([
-  'headed', 'manual-login', 'screenshots', 'no-single-file', 'help', 'h',
+  'headed', 'manual-login', 'screenshots', 'no-single-file', 'save-session', 'help', 'h',
 ]);
 
 // Static assets and downloads we never want to visit as pages.
@@ -35,6 +36,19 @@ const SKIP_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|svg|css|js|mjs|map|json|pdf|z
 
 // Logout/sign-out URLs: crawling them would end the session we are using.
 const SKIP_LOGOUT_RE = /(log-?out|sign-?out)/i;
+
+// Words in a URL that suggest that merely visiting it changes data. Matched
+// against whole words, so "/users/5/delete" and "/deleteUser" are skipped but
+// "/deleted-items" is not. A heuristic: it cannot catch every such link.
+const UNSAFE_WORDS = new Set([
+  'delete', 'del', 'destroy', 'remove', 'purge', 'trash', 'truncate', 'reset',
+  'revoke', 'disable', 'enable', 'activate', 'deactivate', 'suspend', 'ban',
+  'approve', 'reject', 'cancel', 'unsubscribe', 'impersonate',
+]);
+
+// Block script execution when a saved page is opened.
+const SAVED_PAGE_CSP =
+  '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'; object-src \'none\'">';
 
 // Selectors for the username/email field, in priority order (from the spec).
 const USERNAME_SELECTORS = [
@@ -147,6 +161,22 @@ function isSkippable(href) {
   return false;
 }
 
+// True if the path, query or hash contains a word from UNSAFE_WORDS.
+function looksUnsafe(href) {
+  const u = new URL(href);
+  return `${u.pathname} ${u.search} ${u.hash}`
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2') // deleteUser -> delete User
+    .split(/[^A-Za-z]+/)
+    .some((word) => UNSAFE_WORDS.has(word.toLowerCase()));
+}
+
+// Put the CSP right after the doctype: the parser moves it into <head>, and no
+// markup from the captured site can come before it.
+function blockSavedScripts(html) {
+  const doctype = html.match(/^\uFEFF?\s*<!doctype[^>]*>/i)?.[0] ?? '';
+  return doctype + SAVED_PAGE_CSP + html.slice(doctype.length);
+}
+
 // Prompt on the terminal and wait for the user to press ENTER.
 async function waitForEnter(message) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -225,6 +255,10 @@ OPTIONS
   --manual-login         Open the browser and log in yourself (implies --headed)
   --screenshots          Also save a full-page PNG per page
   --no-single-file       Save raw page.content() instead of an inlined HTML file
+  --login-origin <urls>  Other origins allowed to receive the password, comma
+                         separated (for single sign-on)
+  --save-session         Keep cookies/localStorage after the run, in
+                         ~/.uicatcher/sessions/<name>.json
   --help, -h             Show this help and exit
 
 INTERACTIVE MODE
@@ -244,9 +278,10 @@ EXAMPLES
     node capture.js --name MyAdmin --url https://admin.example.com/login \\
       --manual-login --base-dir "D:\\captures"
 
-NOTE
-  <output>\\<name>\\auth.json holds your session cookies and localStorage.
-  It is sensitive: do not commit it or share it.
+SAFETY
+  The crawler skips links that look like they change data (delete, remove,
+  reset...). This cannot catch all of them: use a read-only account or a test
+  site. A file written by --save-session is sensitive: do not share it.
 `;
   process.stdout.write(text);
 }
@@ -287,6 +322,12 @@ async function resolveConfig(flags) {
   cfg.headed = !!flags.headed || cfg.manualLogin; // manual login needs a window
   cfg.screenshots = !!flags.screenshots;
   cfg.singleFile = !flags['no-single-file'];
+  cfg.saveSession = !!flags['save-session'];
+  cfg.loginOrigins = String(flags['login-origin'] || '')
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean)
+    .map((v) => new URL(v).origin);
 
   cfg.maxPages = flags['max-pages'] !== undefined
     ? parseNonNegativeInt(flags['max-pages'], 'max-pages') : DEFAULTS.maxPages;
@@ -408,6 +449,20 @@ async function findVisiblePassword(page) {
   return null;
 }
 
+// Refuse to send credentials anywhere but the configured site. An http -> https
+// upgrade of the same host counts as the same site.
+function assertLoginTarget(target, cfg) {
+  const want = new URL(cfg.url);
+  const got = new URL(target);
+  const upgraded = want.protocol === 'http:' && got.protocol === 'https:' &&
+    !want.port && !got.port && want.hostname === got.hostname;
+  if (got.origin === want.origin || upgraded || cfg.loginOrigins.includes(got.origin)) return;
+  throw new Error(
+    `Not sending credentials to ${got.origin}: it is not the origin of --url. ` +
+    `If you trust it (single sign-on), add --login-origin ${got.origin} or use --manual-login.`,
+  );
+}
+
 // Automatic login (spec section 5). Returns true when a login form was found
 // and submitted; false when the start page had no visible password field.
 async function automaticLogin(page, cfg) {
@@ -422,6 +477,21 @@ async function automaticLogin(page, cfg) {
   // We fall back to page-wide selectors when the form has no match.
   const form = pwd.locator('xpath=ancestor::form[1]');
   const hasForm = (await form.count().catch(() => 0)) > 0;
+
+  // Check both the page we are on and where the form would be sent.
+  assertLoginTarget(page.url(), cfg);
+  const actions = await pwd.evaluate((el) => {
+    const owner = el.form;
+    if (!owner) return [];
+    const nodes = [owner, ...owner.querySelectorAll('[formaction]')];
+    return nodes
+      .map((n) => n.getAttribute(n === owner ? 'action' : 'formaction'))
+      .filter(Boolean)
+      .map((v) => new URL(v, document.baseURI).href);
+  });
+  for (const action of actions) {
+    if (/^https?:/i.test(action)) assertLoginTarget(action, cfg);
+  }
 
   let userField = null;
   if (hasForm) userField = await firstVisible(form, USERNAME_SELECTORS);
@@ -470,12 +540,15 @@ async function automaticLogin(page, cfg) {
 // ---------------------------------------------------------------------------
 
 // No HTML-parsing library: we read the live DOM in the page context instead.
-// Covers plain links plus common SPA router attributes (routerlink, to, ...).
+// Covers plain links plus common SPA router attributes (routerlink, to).
+// data-url/data-href usually feed scripts (AJAX actions), so they are ignored,
+// as are links marked with data-method or data-confirm.
 function collectCandidateLinks() {
-  const attrs = ['href', 'routerlink', 'to', 'data-href', 'data-url'];
+  const attrs = ['href', 'routerlink', 'to'];
   const out = new Set();
   const selector = attrs.map((a) => `[${a}]`).join(',');
   for (const el of document.querySelectorAll(selector)) {
+    if (el.matches('[data-method], [data-confirm]')) continue;
     for (const a of attrs) {
       const v = el.getAttribute(a);
       if (v && v.trim()) out.add(v.trim());
@@ -569,7 +642,7 @@ async function crawl(context, startUrl, ctx) {
       } else {
         html = await page.content();
       }
-      fs.writeFileSync(path.join(pagesDir, htmlName), html, 'utf8');
+      fs.writeFileSync(path.join(pagesDir, htmlName), blockSavedScripts(html), 'utf8');
 
       if (cfg.screenshots) {
         try {
@@ -598,6 +671,10 @@ async function crawl(context, startUrl, ctx) {
           if (isSkippable(href)) continue;
           if (seen.has(href)) continue;
           seen.add(href);
+          if (looksUnsafe(href)) {
+            console.log(`  -> skipped (may change data): ${href}`);
+            continue;
+          }
           queue.push({ url: href, depth: depth + 1 });
         }
       }
@@ -710,9 +787,15 @@ async function main() {
       await automaticLogin(page, cfg);
     }
 
-    // Keep the session so the same login is reused by anyone who opens it later.
-    await context.storageState({ path: path.join(outDir, 'auth.json') });
-    console.log(`Session saved to ${path.join(outDir, 'auth.json')}`);
+    // Session cookies are as good as a password: only written when asked for,
+    // and kept out of the capture folder, which is meant to be shared.
+    if (cfg.saveSession) {
+      const sessionDir = path.join(os.homedir(), '.uicatcher', 'sessions');
+      const sessionFile = path.join(sessionDir, `${safeName(cfg.name)}.json`);
+      fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(sessionFile, JSON.stringify(await context.storageState()), { mode: 0o600 });
+      console.log(`Session saved to ${sessionFile}`);
+    }
 
     // Close the login tab; the crawl opens a fresh tab per page.
     const startUrl = page.url();
