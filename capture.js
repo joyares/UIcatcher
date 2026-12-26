@@ -487,7 +487,8 @@ async function guardLoginRequests(context, cfg) {
     const req = route.request();
     const sends = req.method() !== 'GET' || req.isNavigationRequest();
     if (sends && /^https?:/i.test(req.url()) && !isLoginTarget(req.url(), cfg)) {
-      blocked.push(req.url());
+      // Origin only: a GET form puts the password in the query string.
+      blocked.push(new URL(req.url()).origin);
       return route.abort();
     }
     return route.continue();
